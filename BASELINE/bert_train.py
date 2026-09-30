@@ -8,10 +8,13 @@ from contextlib import nullcontext
 import json
 import math
 from pathlib import Path
+import resource
+import shutil
 import time
 
 import torch
 import torch.optim as optim
+from torch.profiler import ProfilerActivity, profile, record_function, schedule
 from torch.optim.lr_scheduler import StepLR
 from transformers import AutoModelForQuestionAnswering, AutoTokenizer
 
@@ -113,7 +116,8 @@ def log_initial_loss(model, device, train_loader, epoch, global_step, wandb_run=
             "initial_loss_batch_windows": windows}
 
 
-def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, global_step=0):
+def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, global_step=0,
+          profiler=None, profile_stats=None):
     model.train()
     train_loader.dataset.epoch = epoch
     processed = 0
@@ -129,6 +133,9 @@ def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, g
     last_log_time = start
     last_log_windows = 0
     last_log_step = 0
+    last_print_step = 0
+    active_start_step = args.profile_skip + args.profile_warmup if profiler is not None else None
+    profile_total_steps = active_start_step + args.profile_steps if profiler is not None else None
 
     def log_interval():
         nonlocal last_log_time, last_log_windows, last_log_step
@@ -161,7 +168,18 @@ def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, g
 
     # Fetching batches, tokenization, transfers, and progress updates are timed.
     for batch_idx, batch in enumerate(train_loader):
-        batch = {name: value.to(device) for name, value in batch.items()}
+        active_step = profiler is not None and steps >= active_start_step
+        if profiler is not None:
+            if active_step and device.type == "cuda":
+                profile_stats["h2d_bytes"] += sum(value.numel() * value.element_size()
+                                                   for value in batch.values())
+                transfer_start = time.perf_counter()
+            with record_function("batch_to_device"):
+                batch = {name: value.to(device) for name, value in batch.items()}
+            if active_step and device.type == "cuda":
+                profile_stats["h2d_host_seconds"] += time.perf_counter() - transfer_start
+        else:
+            batch = {name: value.to(device) for name, value in batch.items()}
         optimizer.zero_grad()
         output = model(**batch)
         loss = output.loss
@@ -173,9 +191,14 @@ def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, g
         weighted_loss = loss.detach() * count
         total_loss += weighted_loss
         interval_loss += weighted_loss
-        if steps % args.progress_interval == 0:
+        profile_milestone = profiler is not None and steps in (
+            args.profile_skip, active_start_step, profile_total_steps)
+        if steps % args.progress_interval == 0 or profile_milestone:
             now = time.perf_counter()
-            if args.dry_run:
+            if profiler is not None:
+                target_steps = profile_total_steps
+                approximate = False
+            elif args.dry_run:
                 target_steps = 1
                 approximate = False
             elif args.max_steps is not None:
@@ -192,10 +215,32 @@ def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, g
                 train_loader.dataset.questions_tokenized, len(train_loader.dataset.examples),
                 now - last_print_time), flush=True)
             last_print_time = time.perf_counter()
+            last_print_step = steps
         if steps % args.log_interval == 0:
             log_interval()
+        if profiler is not None:
+            if active_step:
+                profile_stats["active_windows"] += count
+            if steps == active_start_step:
+                synchronize(device)
+                if device.type == "cuda":
+                    torch.cuda.reset_peak_memory_stats(device)
+                profiler.step()
+                profile_stats["active_start"] = time.perf_counter()
+            elif steps == profile_total_steps:
+                synchronize(device)
+                profile_stats["active_seconds"] = time.perf_counter() - profile_stats["active_start"]
+                if device.type == "cuda":
+                    profile_stats["peak_gpu_allocated_bytes"] = torch.cuda.max_memory_allocated(device)
+                    profile_stats["peak_gpu_reserved_bytes"] = torch.cuda.max_memory_reserved(device)
+                profiler.step()
+                break
+            else:
+                profiler.step()
         if args.dry_run or (args.max_steps is not None and steps >= args.max_steps):
             break
+    if profiler is not None and steps < profile_total_steps:
+        raise RuntimeError("Dataset ended before all profiling steps completed")
     if processed == 0:
         raise RuntimeError("No training windows were processed")
     if steps != last_log_step:
@@ -205,7 +250,7 @@ def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, g
     mean_loss = total_loss.item() / processed
     if not math.isfinite(mean_loss):
         raise RuntimeError("Non-finite epoch loss")
-    if steps % args.progress_interval != 0:
+    if steps != last_print_step:
         print("Train Epoch: {} [step {} (100.0% complete); 0 remaining]".format(
             epoch, steps), flush=True)
     result = {
@@ -216,7 +261,9 @@ def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, g
         "peak_gpu_allocated_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
         "peak_gpu_reserved_bytes": torch.cuda.max_memory_reserved(device) if device.type == "cuda" else None,
     }
-    if wandb_run is not None:
+    if profiler is not None:
+        result["profile_only"] = True
+    if wandb_run is not None and profiler is None:
         epoch_metrics = {
             "global_step": global_step + steps,
             "train/epoch": epoch,
@@ -230,6 +277,79 @@ def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, g
         wandb_run.log(epoch_metrics)
     print(json.dumps(result, sort_keys=True), flush=True)
     return result
+
+
+def run_profile(args, model, device, train_loader, optimizer, epoch, wandb_run, global_step):
+    profile_dir = args.output_dir / "profile"
+    profile_dir.mkdir()
+    trace_path = profile_dir / "trace.json"
+    table_path = profile_dir / "operators.txt"
+    stats = {"active_windows": 0, "h2d_bytes": 0, "h2d_host_seconds": 0.0,
+             "peak_gpu_allocated_bytes": None, "peak_gpu_reserved_bytes": None}
+    activities = [ProfilerActivity.CPU]
+    if device.type == "cuda":
+        activities.append(ProfilerActivity.CUDA)
+    if wandb_run is not None:
+        import wandb
+        wandb_trace_handler = wandb.profiler.torch_trace_handler()
+        wandb_trace_dir = Path(wandb_run.dir) / "pytorch_traces"
+    else:
+        wandb_trace_handler = None
+
+    def save_trace(prof):
+        if wandb_trace_handler is None:
+            prof.export_chrome_trace(str(trace_path))
+        else:
+            wandb_trace_handler(prof)
+            # Kineto has finished writing when the handler returns. On some
+            # paths its final rename fails, leaving the complete .tmp trace.
+            if not list(wandb_trace_dir.glob("*.pt.trace.json")):
+                temporary_traces = list(wandb_trace_dir.glob("*.pt.trace.json.tmp"))
+                if len(temporary_traces) == 1:
+                    temporary_traces[0].rename(temporary_traces[0].with_suffix(""))
+
+    with profile(activities=activities,
+                 schedule=schedule(skip_first=args.profile_skip, wait=0,
+                                   warmup=args.profile_warmup, active=args.profile_steps, repeat=1),
+                 on_trace_ready=save_trace, with_flops=True,
+                 record_shapes=False, profile_memory=False) as profiler:
+        result = train(args, model, device, train_loader, optimizer, epoch,
+                       wandb_run=wandb_run, global_step=global_step,
+                       profiler=profiler, profile_stats=stats)
+    if wandb_trace_handler is not None:
+        wandb_traces = list(wandb_trace_dir.glob("*.pt.trace.json"))
+        if len(wandb_traces) != 1:
+            raise RuntimeError("Expected one finalized W&B profiler trace, found "
+                               + str(len(wandb_traces)))
+        shutil.copyfile(wandb_traces[0], trace_path)
+    if not trace_path.exists():
+        raise RuntimeError("Profiler did not export a trace")
+    averages = profiler.key_averages()
+    estimated_flops = sum(event.flops or 0 for event in averages)
+    table = averages.table(sort_by="self_device_time_total" if device.type == "cuda"
+                           else "self_cpu_time_total", row_limit=20)
+    table_path.write_text(table + "\n", encoding="utf-8")
+    summary = {
+        "mode": "profile_only", "device": str(device),
+        "skip_steps": args.profile_skip, "warmup_steps": args.profile_warmup,
+        "active_steps": args.profile_steps, "active_windows": stats["active_windows"],
+        "active_seconds_with_profiler": stats["active_seconds"],
+        "estimated_supported_flops": estimated_flops,
+        "estimated_supported_flops_per_second": estimated_flops / stats["active_seconds"],
+        "h2d_bytes": stats["h2d_bytes"],
+        "h2d_host_seconds": stats["h2d_host_seconds"],
+        "peak_gpu_allocated_bytes": stats["peak_gpu_allocated_bytes"],
+        "peak_gpu_reserved_bytes": stats["peak_gpu_reserved_bytes"],
+        "peak_process_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
+        "trace": str(trace_path), "operator_table": str(table_path),
+        "total_optimizer_steps": result["optimizer_steps"],
+    }
+    if wandb_run is not None:
+        wandb_run.log({"global_step": global_step + result["optimizer_steps"],
+                       **{"profile/" + key: value for key, value in summary.items()
+                          if isinstance(value, (int, float)) and value is not None}})
+    print(json.dumps(summary, sort_keys=True), flush=True)
+    return summary, result
 
 
 def parse_args():
@@ -256,12 +376,23 @@ def parse_args():
     parser.add_argument("--max-examples", type=int, help="Limit raw questions")
     parser.add_argument("--no-cuda", action="store_true", help="Disable CUDA training")
     parser.add_argument("--save-model", action="store_true")
+    parser.add_argument("--profile", action="store_true", help="Run a short profiler-only training segment")
+    parser.add_argument("--profile-skip", type=int, default=2)
+    parser.add_argument("--profile-warmup", type=int, default=2)
+    parser.add_argument("--profile-steps", type=int, default=5)
     parser.add_argument("--checkpoint-every", type=int, default=1,
                         help="Save a resumable checkpoint every N epochs and at the final epoch; 0 disables")
     parser.add_argument("--resume", type=Path, help="Resume from an epoch checkpoint")
     parser.add_argument("--output-dir", type=Path, default=Path(__file__).parent / "results/run")
     args = parser.parse_args()
-    for name in ("batch_size", "epochs", "progress_interval", "log_interval",
+    output_dir = str(args.output_dir).rstrip("\r\n")
+    if not output_dir or "\r" in output_dir or "\n" in output_dir:
+        parser.error("--output-dir cannot contain a newline")
+    if output_dir != str(args.output_dir):
+        print("Removed trailing newline from --output-dir", flush=True)
+        args.output_dir = Path(output_dir)
+    for name in ("batch_size", "epochs", "progress_interval", "log_interval", "profile_warmup",
+                 "profile_steps",
                  "max_length", "max_steps", "max_examples"):
         value = getattr(args, name)
         if value is not None and value <= 0:
@@ -270,6 +401,10 @@ def parse_args():
         parser.error("stride must be nonnegative and smaller than the available context length")
     if args.checkpoint_every < 0:
         parser.error("--checkpoint-every must be nonnegative")
+    if args.profile_skip < 0:
+        parser.error("--profile-skip must be nonnegative")
+    if args.profile and (args.dry_run or args.max_steps is not None or args.save_model):
+        parser.error("--profile cannot be combined with --dry-run, --max-steps, or --save-model")
     if not math.isfinite(args.lr) or args.lr <= 0 or not math.isfinite(args.gamma) or args.gamma <= 0:
         parser.error("lr and gamma must be finite and positive")
     return args
@@ -325,6 +460,7 @@ def main():
             project=args.wandb_project, name=args.output_dir.name,
             dir=str(args.output_dir),
             config={
+                "mode": "profile_only" if args.profile else "train",
                 "model": args.model, "data": str(args.data),
                 "batch_size": args.batch_size, "epochs": args.epochs,
                 "learning_rate": args.lr, "max_length": args.max_length,
@@ -342,6 +478,15 @@ def main():
             if device.type == "cuda":
                 torch.cuda.set_rng_state(cuda_rng_state, device)
         initial_result = log_initial_loss(model, device, train_loader, start_epoch, global_step, wandb_run)
+        if args.profile:
+            profile_summary, partial_result = run_profile(
+                args, model, device, train_loader, optimizer, start_epoch, wandb_run, global_step)
+            summary = {"mode": "profile_only", **initial_result,
+                       "profile": profile_summary, "partial_training": partial_result}
+            (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n",
+                                                          encoding="utf-8")
+            print("Results saved in " + str(args.output_dir), flush=True)
+            return
         with (args.output_dir / "epochs.jsonl").open("w", encoding="utf-8") as handle:
             for old_result in epochs:
                 handle.write(json.dumps(old_result) + "\n")
