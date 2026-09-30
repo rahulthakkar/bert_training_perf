@@ -12,7 +12,7 @@ The loop adapts the course's [CFR24 MNIST DDP training script](https://github.co
 | `run.sh` | Activates the environment at `$STORE/envs/hpcToolsAI` and passes artifact paths to the trainer. Adapted based on the course repo [launcher](https://github.com/diegoandradecanosa/CFR24/blob/main/pytorch_dist/DDP/001/mnist_classify_ddp.sh). |
 | `submit.slurm` | Requests one A100 and launches the job. Again adapted based on the course repo [SLURM script](https://github.com/diegoandradecanosa/CFR24/blob/main/pytorch_dist/DDP/001/ddpsrunSBATCH.sh). |
 
-Defaults: two epochs, batch size 128, sequence length 384, context stride 128, float32 without AMP, and fixed padding. The current data loader uses 16 workers, prefetch factor 2, persistent workers, pinned memory, nonblocking GPU transfers, and `drop_last=False`. Use `--num-workers 0 --no-pin-memory --no-non-blocking` to restore the earlier loader settings. Batch size and throughput count tokenized **windows**, not questions. Some SQuAD contexts are too long for the 384-token input. The code splits them into overlapping windows, and each window becomes a training example. One question can therefore produce several windows. Tokenization repeats each epoch.
+Defaults: two epochs, batch size 128, sequence length 384, context stride 128, float32, eager execution, and fixed padding. The data loader uses 16 workers, prefetch factor 2, persistent workers, pinned memory, and nonblocking GPU transfers. Use `--num-workers 0 --no-pin-memory --no-non-blocking` to restore the simplest loader settings. The combined `--bf16 --compile` variant uses BF16 autocast and PyTorch's default compile mode. Compilation sets `drop_last=True` to keep batch shapes fixed; otherwise the last partial batches are kept. Batch size and throughput count tokenized **windows**, not questions. Some SQuAD contexts are too long for the 384-token input. The code splits them into overlapping windows, and each window becomes a training example. One question can therefore produce several windows. Tokenization repeats each epoch.
 
 ## Run on FT3
 
@@ -27,8 +27,8 @@ python BASELINE/prepare.py \
   --data-dir "$LUSTRE/bert_artifacts/data" \
   --model-dir "$LUSTRE/bert_artifacts/model"
 
-run_dir="$LUSTRE/bert_artifacts/logs/data-loading-$(date +%Y%m%d-%H%M%S)"
-sbatch --time=01:30:00 BASELINE/submit.slurm --output-dir "$run_dir"
+run_dir="$LUSTRE/bert_artifacts/logs/bf16-compile-$(date +%Y%m%d-%H%M%S)"
+sbatch --time=01:30:00 BASELINE/submit.slurm --bf16 --compile --output-dir "$run_dir"
 ```
 
 W&B is on by default. Log in with `wandb login`, set `WANDB_MODE=offline`, or pass `--no-wandb`. A checkpoint is saved after each epoch by default; `--checkpoint-every 0` disables this. Resume with a new output directory and `--resume path/to/epoch-0001.pt --epochs 2`, where `--epochs` is the total target. 
@@ -38,8 +38,8 @@ W&B is on by default. Log in with `wandb login`, set `WANDB_MODE=offline`, or pa
 Run profiling separately from the training-time measurement:
 
 ```bash
-profile_dir="$LUSTRE/bert_artifacts/logs/data-loading-profile-$(date +%Y%m%d-%H%M%S)"
-sbatch BASELINE/submit.slurm --profile --output-dir "$profile_dir"
+profile_dir="$LUSTRE/bert_artifacts/logs/bf16-compile-profile-$(date +%Y%m%d-%H%M%S)"
+sbatch BASELINE/submit.slurm --bf16 --compile --profile --output-dir "$profile_dir"
 ```
 
 The profiler skips 2 updates, warms up for 2, records 5, then stops. Override these with `--profile-skip`, `--profile-warmup`, and `--profile-steps`. The profile run writes `summary.json`, `profile/trace.json`, and `profile/operators.txt` under the output directory. With W&B enabled, its PyTorch profiler handler saves a second trace in the run files. If running offline, sync the run before viewing it on W&B. If W&B's TensorBoard tab is unavailable, download `profile/trace.json` and open it in Chrome at `chrome://tracing`. `--no-wandb` keeps only the local files. The profile run does not finish an epoch or save a checkpoint.
@@ -74,12 +74,39 @@ The separate run `simplest-baseline-profile-20260930-205021` skipped 2 steps, wa
 
 ### Data-loading variant
 
-The next A100 run combines the loader settings listed above. Its timing and memory results will be added here after measurement. The dataset shards questions across workers; progress counts questions in batches received by the training loop. The last partial batch from each worker is kept. The profile's process RSS measures the trainer only, not its workers.
+The completed run `updated-data-loading-20260930-213115` used 16 persistent workers, prefetch factor 2, pinned memory, and nonblocking transfers. Batch size, precision, sequence length, and model were unchanged; `drop_last=False` kept all windows.
+
+| Run | Training time | Windows | Window throughput | Optimizer steps |
+| --- | ---: | ---: | ---: | ---: |
+| Epoch 1 | 1,233.69 s | 88,524 | 71.76 windows/s | 704 |
+| Epoch 2 | 1,234.09 s | 88,524 | 71.73 windows/s | 704 |
+| Total | 2,467.78 s (41 min 8 s) | 177,048 | 71.74 windows/s | 1,408 |
+
+The separate run `updated-data-loading-profile-20260930-214603` skipped 2 steps, warmed up for 2, and profiled 5 steps (640 windows).
+
+| Metric | Value |
+| --- | ---: |
+| Peak GPU memory allocated | 30.15 GiB |
+| Peak GPU memory reserved | 30.30 GiB |
+| Peak trainer process RSS (profile run) | 1.71 GiB |
+| Profiled active time | 8.63 s |
+| Estimated supported FLOPs* | 125.25 trillion |
+| Estimated average FLOP rate* | 14.51 TFLOP/s |
+| Batch fetching, 5 profiled steps | 0.38 ms |
+| `batch_to_device` host time, 5 profiled steps | 1.02 ms |
+| GPU host-to-device copy time, 5 profiled steps | 0.29 ms |
+
+\* PyTorch estimates FLOPs for supported operators, mainly matrix multiplication here. The rate uses profiled wall time, so it is not peak hardware performance. Process RSS excludes DataLoader workers.
+
+The full run was 0.9% slower than the simplest baseline despite the shorter host transfer call. Worker sharding produced more partial batches (704 rather than 692 updates per epoch) for the same 88,524 windows, so both windows and steps matter when comparing these runs.
+
+### BF16 and compilation
+
+The next run combines BF16 autocast and `torch.compile` in its default mode. We avoided `max-autotune` to limit compilation startup time. The first compiled step and the rest of each epoch are timed separately, while the full epoch time still includes compilation. Results will be added after the A100 run.
 
 ## Current bottleneck and possible solution
 
 | Trace finding | Possible change | Check |
 | --- | --- | --- |
-| Matrix multiplications (`aten::mm` and `aten::addmm`) account for about 84% of recorded GPU time. | Test BF16 mixed precision later. | Compare unprofiled window throughput and peak GPU memory at batch size 128. |
-| Most `batch_to_device` host time is `cudaStreamSynchronize`, waiting for GPU work; actual copies are short. | The data-loading variant uses pinned batches and nonblocking transfers. | Compare window throughput and a short trace; a shorter host call alone does not prove faster training. |
-| Batch fetching took 0.56 s of the 8.75 s active profile. | The data-loading variant uses 16 persistent workers, with 2 prefetched batches per worker. | Compare full-run window throughput and W&B host-memory readings. |
+| Matrix multiplications (`aten::mm` and `aten::addmm`) account for about 84% of recorded GPU time in the updated loader profile. | Try BF16 autocast and default `torch.compile` together. | Compare full-run window throughput, first-step cost, and peak GPU memory. |
+| Pinned, nonblocking transfers reduced measured `batch_to_device` host time from 6.27 s to 1.02 ms over five profiled steps; full-run throughput fell by 0.9%. | Keep the loader settings for the next run, but do not assume transfer time limits throughput. | Recheck the trace after BF16 and compilation change GPU work. |

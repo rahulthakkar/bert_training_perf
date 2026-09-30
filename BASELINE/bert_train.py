@@ -83,7 +83,7 @@ def load_checkpoint(path, args, device, model, optimizer, scheduler):
 
 
 def log_initial_loss(model, device, train_loader, epoch, global_step, wandb_run=None,
-                     non_blocking=False):
+                     non_blocking=False, bf16=False):
     model.train()
     train_loader.dataset.epoch = epoch
     synchronize(device)
@@ -97,7 +97,8 @@ def log_initial_loss(model, device, train_loader, epoch, global_step, wandb_run=
         batch = {name: value.to(device, non_blocking=non_blocking)
                  for name, value in batch.items()}
         with torch.no_grad():
-            loss = model(**batch).loss.item()
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=bf16):
+                loss = model(**batch).loss.item()
     seconds = time.perf_counter() - start
     if not math.isfinite(loss):
         raise RuntimeError("Non-finite initial loss")
@@ -126,6 +127,8 @@ def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, g
     processed = 0
     questions_seen = 0
     steps = 0
+    first_step_seconds = None
+    first_step_windows = None
     total_loss = torch.zeros((), device=device)
     interval_loss = torch.zeros((), device=device)
     if device.type == "cuda":
@@ -189,8 +192,9 @@ def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, g
             batch = {name: value.to(device, non_blocking=non_blocking)
                      for name, value in batch.items()}
         optimizer.zero_grad()
-        output = model(**batch)
-        loss = output.loss
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=args.bf16):
+            output = model(**batch)
+            loss = output.loss
         loss.backward()
         optimizer.step()
         count = batch["input_ids"].shape[0]
@@ -199,6 +203,10 @@ def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, g
         weighted_loss = loss.detach() * count
         total_loss += weighted_loss
         interval_loss += weighted_loss
+        if args.compile and steps == 1:
+            synchronize(device)
+            first_step_seconds = time.perf_counter() - start
+            first_step_windows = processed
         profile_milestone = profiler is not None and steps in (
             args.profile_skip, active_start_step, profile_total_steps)
         if steps % args.progress_interval == 0 or profile_milestone:
@@ -269,6 +277,12 @@ def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, g
         "peak_gpu_allocated_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
         "peak_gpu_reserved_bytes": torch.cuda.max_memory_reserved(device) if device.type == "cuda" else None,
     }
+    if args.compile:
+        remaining_seconds = seconds - first_step_seconds
+        remaining_windows = processed - first_step_windows
+        result["first_step_seconds"] = first_step_seconds
+        result["remaining_windows_per_second"] = (remaining_windows / remaining_seconds
+                                                   if remaining_windows and remaining_seconds > 0 else None)
     if profiler is not None:
         result["profile_only"] = True
     if wandb_run is not None and profiler is None:
@@ -282,6 +296,10 @@ def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, g
         }
         if device.type == "cuda":
             epoch_metrics["train/peak_gpu_allocated_gib"] = result["peak_gpu_allocated_bytes"] / 2**30
+        if args.compile:
+            epoch_metrics["train/first_step_seconds"] = first_step_seconds
+            if result["remaining_windows_per_second"] is not None:
+                epoch_metrics["train/remaining_windows_per_second"] = result["remaining_windows_per_second"]
         wandb_run.log(epoch_metrics)
     print(json.dumps(result, sort_keys=True), flush=True)
     return result
@@ -378,6 +396,8 @@ def parse_args():
     parser.add_argument("--no-pin-memory", action="store_true")
     parser.add_argument("--no-persistent-workers", action="store_true")
     parser.add_argument("--no-non-blocking", action="store_true")
+    parser.add_argument("--bf16", action="store_true", help="Use BF16 autocast for forward pass and loss")
+    parser.add_argument("--compile", action="store_true", help="Compile the model with PyTorch's default mode")
     parser.add_argument("--progress-interval", type=int, default=50,
                         help="Print steps completed and remaining every N optimizer updates")
     parser.add_argument("--log-interval", type=int, default=300,
@@ -437,6 +457,8 @@ def main():
             raise RuntimeError("CUDA is unavailable. Check the venv PyTorch build and NVIDIA driver, or use --no-cuda to train on CPU.")
         device = torch.device("cuda:0")
         torch.cuda.set_device(device)
+    if args.bf16 and device.type == "cuda" and not torch.cuda.is_bf16_supported():
+        raise RuntimeError("This GPU does not support BF16; run on an A100 or omit --bf16")
     examples = read_squad(args.data, args.max_examples)
     load_kwargs = {"local_files_only": args.local_files_only}
     if not Path(args.model).is_dir():
@@ -453,7 +475,7 @@ def main():
         "batch_size": args.batch_size,
         "num_workers": args.num_workers,
         "pin_memory": device.type == "cuda" and not args.no_pin_memory,
-        "drop_last": False,
+        "drop_last": args.compile,
     }
     if args.num_workers > 0:
         loader_options["prefetch_factor"] = args.prefetch_factor
@@ -490,7 +512,10 @@ def main():
                 "learning_rate": args.lr, "max_length": args.max_length,
                 "stride": args.stride, "seed": args.seed,
                 "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU",
-                "precision": str(model.dtype).replace("torch.", ""),
+                "precision": "bf16 autocast" if args.bf16 else "float32",
+                "model_weight_dtype": str(model.dtype).replace("torch.", ""),
+                "compiled": args.compile,
+                "compile_mode": "default" if args.compile else None,
                 "attention": getattr(model.config, "_attn_implementation", None),
                 "num_workers": train_loader.num_workers,
                 "prefetch_factor": train_loader.prefetch_factor,
@@ -507,10 +532,11 @@ def main():
             if device.type == "cuda":
                 torch.cuda.set_rng_state(cuda_rng_state, device)
         initial_result = log_initial_loss(model, device, train_loader, start_epoch, global_step,
-                                          wandb_run, args.non_blocking)
+                                          wandb_run, args.non_blocking, args.bf16)
+        training_model = torch.compile(model) if args.compile else model
         if args.profile:
             profile_summary, partial_result = run_profile(
-                args, model, device, train_loader, optimizer, start_epoch, wandb_run, global_step)
+                args, training_model, device, train_loader, optimizer, start_epoch, wandb_run, global_step)
             summary = {"mode": "profile_only", **initial_result,
                        "profile": profile_summary, "partial_training": partial_result}
             (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n",
@@ -521,7 +547,7 @@ def main():
             for old_result in epochs:
                 handle.write(json.dumps(old_result) + "\n")
             for epoch in range(start_epoch, args.epochs + 1):
-                result = train(args, model, device, train_loader, optimizer, epoch,
+                result = train(args, training_model, device, train_loader, optimizer, epoch,
                                wandb_run=wandb_run, global_step=global_step)
                 epochs.append(result)
                 global_step += result["optimizer_steps"]
