@@ -82,7 +82,8 @@ def load_checkpoint(path, args, device, model, optimizer, scheduler):
     return epoch + 1, checkpoint["global_step"], epochs, checkpoint["cpu_rng_state"], checkpoint["cuda_rng_state"]
 
 
-def log_initial_loss(model, device, train_loader, epoch, global_step, wandb_run=None):
+def log_initial_loss(model, device, train_loader, epoch, global_step, wandb_run=None,
+                     non_blocking=False):
     model.train()
     train_loader.dataset.epoch = epoch
     synchronize(device)
@@ -92,7 +93,9 @@ def log_initial_loss(model, device, train_loader, epoch, global_step, wandb_run=
         batch = next(iter(train_loader), None)
         if batch is None:
             raise RuntimeError("No training windows were available for the initial loss")
-        batch = {name: value.to(device) for name, value in batch.items()}
+        batch.pop("_question_start")
+        batch = {name: value.to(device, non_blocking=non_blocking)
+                 for name, value in batch.items()}
         with torch.no_grad():
             loss = model(**batch).loss.item()
     seconds = time.perf_counter() - start
@@ -121,6 +124,7 @@ def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, g
     model.train()
     train_loader.dataset.epoch = epoch
     processed = 0
+    questions_seen = 0
     steps = 0
     total_loss = torch.zeros((), device=device)
     interval_loss = torch.zeros((), device=device)
@@ -136,6 +140,7 @@ def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, g
     last_print_step = 0
     active_start_step = args.profile_skip + args.profile_warmup if profiler is not None else None
     profile_total_steps = active_start_step + args.profile_steps if profiler is not None else None
+    non_blocking = args.non_blocking and device.type == "cuda"
 
     def log_interval():
         nonlocal last_log_time, last_log_windows, last_log_step
@@ -168,6 +173,7 @@ def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, g
 
     # Fetching batches, tokenization, transfers, and progress updates are timed.
     for batch_idx, batch in enumerate(train_loader):
+        questions_seen += int(batch.pop("_question_start").sum().item())
         active_step = profiler is not None and steps >= active_start_step
         if profiler is not None:
             if active_step and device.type == "cuda":
@@ -175,11 +181,13 @@ def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, g
                                                    for value in batch.values())
                 transfer_start = time.perf_counter()
             with record_function("batch_to_device"):
-                batch = {name: value.to(device) for name, value in batch.items()}
+                batch = {name: value.to(device, non_blocking=non_blocking)
+                         for name, value in batch.items()}
             if active_step and device.type == "cuda":
                 profile_stats["h2d_host_seconds"] += time.perf_counter() - transfer_start
         else:
-            batch = {name: value.to(device) for name, value in batch.items()}
+            batch = {name: value.to(device, non_blocking=non_blocking)
+                     for name, value in batch.items()}
         optimizer.zero_grad()
         output = model(**batch)
         loss = output.loss
@@ -205,14 +213,14 @@ def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, g
                 target_steps = args.max_steps
                 approximate = False
             else:
-                questions = train_loader.dataset.questions_tokenized
-                target_steps = max(steps, round(len(train_loader.dataset.examples) * steps / questions))
+                target_steps = max(steps, round(len(train_loader.dataset.examples) * steps
+                                                / max(1, questions_seen)))
                 approximate = True
             marker = "~" if approximate else ""
             print("Train Epoch: {} [step {}/{}{} ({:.1f}% complete); {}{} remaining; {}/{} questions; {:.1f}s since last print]".format(
                 epoch, steps, marker, target_steps, 100 * steps / target_steps,
                 marker, max(0, target_steps - steps),
-                train_loader.dataset.questions_tokenized, len(train_loader.dataset.examples),
+                questions_seen, len(train_loader.dataset.examples),
                 now - last_print_time), flush=True)
             last_print_time = time.perf_counter()
             last_print_step = steps
@@ -256,7 +264,7 @@ def train(args, model, device, train_loader, optimizer, epoch, wandb_run=None, g
     result = {
         "epoch": epoch, "training_seconds": seconds, "windows_processed": processed,
         "windows_per_second": processed / seconds, "optimizer_steps": steps,
-        "questions_tokenized": train_loader.dataset.questions_tokenized,
+        "questions_tokenized": questions_seen,
         "mean_loss": mean_loss,
         "peak_gpu_allocated_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
         "peak_gpu_reserved_bytes": torch.cuda.max_memory_reserved(device) if device.type == "cuda" else None,
@@ -365,6 +373,11 @@ def parse_args():
     parser.add_argument("--max-length", type=int, default=384)
     parser.add_argument("--stride", type=int, default=128)
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--num-workers", type=int, default=16)
+    parser.add_argument("--prefetch-factor", type=int, default=2)
+    parser.add_argument("--no-pin-memory", action="store_true")
+    parser.add_argument("--no-persistent-workers", action="store_true")
+    parser.add_argument("--no-non-blocking", action="store_true")
     parser.add_argument("--progress-interval", type=int, default=50,
                         help="Print steps completed and remaining every N optimizer updates")
     parser.add_argument("--log-interval", type=int, default=300,
@@ -392,7 +405,7 @@ def parse_args():
         print("Removed trailing newline from --output-dir", flush=True)
         args.output_dir = Path(output_dir)
     for name in ("batch_size", "epochs", "progress_interval", "log_interval", "profile_warmup",
-                 "profile_steps",
+                 "profile_steps", "prefetch_factor",
                  "max_length", "max_steps", "max_examples"):
         value = getattr(args, name)
         if value is not None and value <= 0:
@@ -403,6 +416,8 @@ def parse_args():
         parser.error("--checkpoint-every must be nonnegative")
     if args.profile_skip < 0:
         parser.error("--profile-skip must be nonnegative")
+    if args.num_workers < 0:
+        parser.error("--num-workers must be nonnegative")
     if args.profile and (args.dry_run or args.max_steps is not None or args.save_model):
         parser.error("--profile cannot be combined with --dry-run, --max-steps, or --save-model")
     if not math.isfinite(args.lr) or args.lr <= 0 or not math.isfinite(args.gamma) or args.gamma <= 0:
@@ -433,8 +448,17 @@ def main():
         if not example["question"].strip():
             raise ValueError("Empty question for " + example["id"])
     dataset = SquadWindows(examples, tokenizer, args.max_length, args.stride, args.seed)
-    train_loader = torch.utils.data.DataLoader(dataset, batch_size=args.batch_size,
-                                              num_workers=0, pin_memory=False, drop_last=False)
+    args.non_blocking = device.type == "cuda" and not args.no_non_blocking
+    loader_options = {
+        "batch_size": args.batch_size,
+        "num_workers": args.num_workers,
+        "pin_memory": device.type == "cuda" and not args.no_pin_memory,
+        "drop_last": False,
+    }
+    if args.num_workers > 0:
+        loader_options["prefetch_factor"] = args.prefetch_factor
+        loader_options["persistent_workers"] = not args.no_persistent_workers
+    train_loader = torch.utils.data.DataLoader(dataset, **loader_options)
     model = AutoModelForQuestionAnswering.from_pretrained(args.model, **load_kwargs).to(device)
     if args.max_length > model.config.max_position_embeddings:
         raise ValueError("max-length exceeds the model positional embedding limit")
@@ -469,6 +493,11 @@ def main():
                 "precision": str(model.dtype).replace("torch.", ""),
                 "attention": getattr(model.config, "_attn_implementation", None),
                 "num_workers": train_loader.num_workers,
+                "prefetch_factor": train_loader.prefetch_factor,
+                "persistent_workers": train_loader.persistent_workers,
+                "pin_memory": train_loader.pin_memory,
+                "non_blocking": args.non_blocking,
+                "drop_last": train_loader.drop_last,
             },
         )
         run_context.define_metric("train/*", step_metric="global_step")
@@ -477,7 +506,8 @@ def main():
             torch.set_rng_state(cpu_rng_state)
             if device.type == "cuda":
                 torch.cuda.set_rng_state(cuda_rng_state, device)
-        initial_result = log_initial_loss(model, device, train_loader, start_epoch, global_step, wandb_run)
+        initial_result = log_initial_loss(model, device, train_loader, start_epoch, global_step,
+                                          wandb_run, args.non_blocking)
         if args.profile:
             profile_summary, partial_result = run_profile(
                 args, model, device, train_loader, optimizer, start_epoch, wandb_run, global_step)

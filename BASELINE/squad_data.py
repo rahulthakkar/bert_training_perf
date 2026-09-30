@@ -75,6 +75,7 @@ def tokenize_example(example, tokenizer, max_length, stride):
                    for name in tokenizer.model_input_names if name in encoded}
         feature["start_positions"] = torch.tensor(start, dtype=torch.long)
         feature["end_positions"] = torch.tensor(end, dtype=torch.long)
+        feature["_question_start"] = torch.tensor(window_index == 0, dtype=torch.long)
         yield feature
 
 
@@ -93,15 +94,23 @@ class SquadWindows(IterableDataset):
         self.max_length = max_length
         self.stride = stride
         self.seed = seed
-        self.epoch = 1
-        self.questions_tokenized = 0
+        # Persistent DataLoader workers keep their dataset copies between epochs.
+        self._epoch = torch.tensor(1, dtype=torch.long).share_memory_()
+
+    @property
+    def epoch(self):
+        return int(self._epoch.item())
+
+    @epoch.setter
+    def epoch(self, value):
+        self._epoch.fill_(value)
 
     def __iter__(self):
-        if torch.utils.data.get_worker_info() is not None:
-            raise RuntimeError("SquadWindows supports num_workers=0")
-        self.questions_tokenized = 0
+        worker = torch.utils.data.get_worker_info()
         generator = torch.Generator().manual_seed(self.seed + self.epoch - 1)
-        for index in torch.randperm(len(self.examples), generator=generator).tolist():
-            self.questions_tokenized += 1
+        indices = torch.randperm(len(self.examples), generator=generator).tolist()
+        if worker is not None:
+            indices = indices[worker.id::worker.num_workers]
+        for index in indices:
             yield from tokenize_example(self.examples[index], self.tokenizer,
                                         self.max_length, self.stride)
