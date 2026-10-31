@@ -1,10 +1,11 @@
-"""Read raw SQuAD 1.1 and tokenize windows only when the loader requests them."""
+"""Read SQuAD 1.1 and expose its tokenized windows as an indexed dataset."""
 
+from bisect import bisect_right
 import json
 from pathlib import Path
 
 import torch
-from torch.utils.data import IterableDataset
+from torch.utils.data import Dataset
 
 
 def read_squad(path, max_examples=None):
@@ -79,38 +80,67 @@ def tokenize_example(example, tokenizer, max_length, stride):
         yield feature
 
 
-class SquadWindows(IterableDataset):
-    """Shuffle raw questions each epoch, then lazily yield their context windows.
+def count_example_windows(example, tokenizer, max_length, stride):
+    """Count context windows without constructing the training tensors."""
+    question = example["question"].strip()
+    question_length = len(tokenizer.encode(question, add_special_tokens=False))
+    context_capacity = max_length - question_length - tokenizer.num_special_tokens_to_add(pair=True)
+    if context_capacity <= stride:
+        raise ValueError("Question {} leaves only {} context tokens: increase max-length or reduce stride".format(
+            example["id"], context_capacity))
+    encoded = tokenizer(
+        question, example["context"],
+        truncation="only_second", max_length=max_length, stride=stride,
+        return_overflowing_tokens=True,
+    )
+    return len(encoded["input_ids"])
 
-    Flattening windows BEFORE DataLoader batching keeps GPU batch size bounded.
-    Tokenized windows are recreated each epoch; only one question's tokenized
-    windows are retained by this iterator at a time.
+
+def count_windows(examples, tokenizer, max_length, stride):
+    return [count_example_windows(example, tokenizer, max_length, stride)
+            for example in examples]
+
+
+class SquadWindowDataset(Dataset):
+    """Map each integer index to one lazily tokenized SQuAD context window.
+
+    The small window-count index makes the dataset compatible with
+    DistributedSampler. The full tokenized features are still created by the
+    DataLoader, so tokenization remains part of the measured training path.
     """
 
-    def __init__(self, examples, tokenizer, max_length, stride, seed):
+    def __init__(self, examples, tokenizer, max_length, stride, window_counts=None):
         super().__init__()
         self.examples = examples
         self.tokenizer = tokenizer
         self.max_length = max_length
         self.stride = stride
-        self.seed = seed
-        # Persistent DataLoader workers keep their dataset copies between epochs.
-        self._epoch = torch.tensor(1, dtype=torch.long).share_memory_()
+        self.window_counts = (list(window_counts) if window_counts is not None
+                              else count_windows(examples, tokenizer, max_length, stride))
+        if len(self.window_counts) != len(self.examples):
+            raise ValueError("Window counts do not match the number of examples")
+        self.window_ends = []
+        total = 0
+        for count in self.window_counts:
+            if count <= 0:
+                raise ValueError("Every SQuAD example must produce at least one window")
+            total += count
+            self.window_ends.append(total)
 
-    @property
-    def epoch(self):
-        return int(self._epoch.item())
+    def __len__(self):
+        return self.window_ends[-1] if self.window_ends else 0
 
-    @epoch.setter
-    def epoch(self, value):
-        self._epoch.fill_(value)
-
-    def __iter__(self):
-        worker = torch.utils.data.get_worker_info()
-        generator = torch.Generator().manual_seed(self.seed + self.epoch - 1)
-        indices = torch.randperm(len(self.examples), generator=generator).tolist()
-        if worker is not None:
-            indices = indices[worker.id::worker.num_workers]
-        for index in indices:
-            yield from tokenize_example(self.examples[index], self.tokenizer,
-                                        self.max_length, self.stride)
+    def __getitem__(self, index):
+        if index < 0:
+            index += len(self)
+        if index < 0 or index >= len(self):
+            raise IndexError(index)
+        example_index = bisect_right(self.window_ends, index)
+        previous_end = self.window_ends[example_index - 1] if example_index else 0
+        window_index = index - previous_end
+        windows = tokenize_example(self.examples[example_index], self.tokenizer,
+                                   self.max_length, self.stride)
+        for current_index, feature in enumerate(windows):
+            if current_index == window_index:
+                return feature
+        raise RuntimeError("Window index changed after the dataset index was built")

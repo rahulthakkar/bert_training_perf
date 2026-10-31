@@ -1,176 +1,127 @@
-# BASELINE: single-GPU BERT training
+# DISTRIBUTED: multi-GPU BERT training
 
-This deliverable trains [BERT-Base uncased](https://huggingface.co/google-bert/bert-base-uncased) on [SQuAD 1.1](https://rajpurkar.github.io/SQuAD-explorer/) using one A100 40 GB GPU on CESGA FinisTerrae III. It measures training performance over a few epochs.
+This deliverable trains [BERT-Base uncased](https://huggingface.co/google-bert/bert-base-uncased) on [SQuAD 1.1](https://rajpurkar.github.io/SQuAD-explorer/) using four NVIDIA A100-PCIE-40GB GPUs on CESGA FinisTerrae III. The SLURM job uses two nodes, two GPUs per node, and one training process per GPU.
 
-The loop adapts the course's [CFR24 MNIST DDP training script](https://github.com/diegoandradecanosa/CFR24/blob/main/pytorch_dist/DDP/001/mnist_classify_ddp.py). It keeps the PyTorch forward, loss, backward, optimizer, and epoch scheduler steps, and removes DDP setup and MNIST-specific code. Hugging Face supplies the PyTorch BERT model and tokenizer; the training loop uses plain PyTorch. The optimizer is AdamW.
+The training loop is based on the BASELINE implementation in this repository. It adds PyTorch distributed initialization, a distributed sampler, global metric reduction, and DDP and FSDP model setup. The measured runs use BF16 mixed precision and `torch.compile`.
 
 | File | Role |
 | --- | --- |
 | `prepare.py` | Downloads SQuAD 1.1 and saves the BERT backbone and tokenizer under `$LUSTRE/bert_artifacts`. The QA head is initialized at training time. |
-| `squad_data.py` | Loads raw questions into memory, tokenizes on demand, creates overlapping context windows, and maps answers to token positions. |
-| `bert_train.py` | Trains on one GPU, measures time and memory, logs loss and throughput, saves resumable checkpoints, and optionally profiles a short run. |
-| `run.sh` | Activates the environment at `$STORE/envs/hpcToolsAI` and passes artifact paths to the trainer. Adapted based on the course repo [launcher](https://github.com/diegoandradecanosa/CFR24/blob/main/pytorch_dist/DDP/001/mnist_classify_ddp.sh). |
-| `submit.slurm` | Requests one A100 and launches the job. Again adapted based on the course repo [SLURM script](https://github.com/diegoandradecanosa/CFR24/blob/main/pytorch_dist/DDP/001/ddpsrunSBATCH.sh). |
+| `squad_data.py` | Loads the questions, indexes overlapping context windows, and tokenizes windows when the DataLoader requests them. |
+| `bert_train.py` | Trains with DDP or FSDP, aggregates timing and memory measurements, writes checkpoints, and optionally collects a PyTorch profile. |
+| `run.sh` | Activates `$STORE/envs/hpcToolsAI`, sets the distributed rank variables, and supplies the shared artifact paths. |
+| `submit.slurm` | Requests two nodes with two A100 GPUs each and launches four training processes with `srun`. |
 
-Defaults: two epochs, batch size 256, learning rate `2e-4`, sequence length 384, context stride 128, float32, eager execution, and fixed padding. The data loader uses 16 workers, prefetch factor 2, persistent workers, pinned memory, and nonblocking GPU transfers. Use `--num-workers 0 --no-pin-memory --no-non-blocking` to restore the simplest loader settings. The combined `--bf16 --compile` variant uses BF16 autocast and PyTorch's default compile mode. Compilation sets `drop_last=True` to keep batch shapes fixed; otherwise the last partial batches are kept. Batch size and throughput count tokenized **windows**, not questions. Some SQuAD contexts are too long for the 384-token input. The code splits them into overlapping windows, and each window becomes a training example. One question can therefore produce several windows. Tokenization repeats each epoch.
+The standard runs use two epochs, batch size 256 per GPU, sequence length 384, context stride 128, BF16, and the default `torch.compile` mode. The global batch size is 1024. The learning rate follows strict linear scaling from the single-GPU batch-256 value of `2e-4`, giving `8e-4` for four GPUs.
+
+The DataLoader uses 16 workers per rank, prefetch factor 2, persistent workers, pinned memory, and nonblocking transfers. `DistributedSampler` gives each rank a different part of the dataset. Compiled runs drop incomplete per-rank batches to keep tensor shapes fixed. Batch sizes and throughput count tokenized windows rather than original questions.
+
+Only rank 0 writes W&B metrics, result files, profiles, and checkpoints. Training metrics are reduced across all four ranks. The memory result is the largest value reported by any rank.
 
 ## Run on FT3
 
-From the repository root, with a CUDA-enabled PyTorch installation in the course virtual environment:
+Prepare the shared data and model once from the repository root:
 
 ```bash
 source "$STORE/envs/hpcToolsAI/bin/activate"
 mkdir -p "$LUSTRE/bert_artifacts/logs"
-
-# One-time download of data and model
-python BASELINE/prepare.py \
+python DISTRIBUTED/prepare.py \
   --data-dir "$LUSTRE/bert_artifacts/data" \
   --model-dir "$LUSTRE/bert_artifacts/model"
-
-run_dir="$LUSTRE/bert_artifacts/logs/bf16-compile-$(date +%Y%m%d-%H%M%S)"
-sbatch --time=01:30:00 BASELINE/submit.slurm --bf16 --compile --output-dir "$run_dir"
 ```
 
-From the repository root inside an interactive A100 allocation, run instead:
+Submit the three batch-256 runs with:
 
 ```bash
-run_dir="$LUSTRE/bert_artifacts/logs/bf16-compile-$(date +%Y%m%d-%H%M%S)"
-bash BASELINE/run.sh --bf16 --compile --output-dir "$run_dir"
+STRATEGY=ddp BATCH_SIZE=256 \
+  sbatch --time=00:10:00 DISTRIBUTED/submit.slurm
+
+STRATEGY=fsdp FSDP_WRAP=model BATCH_SIZE=256 \
+  sbatch --time=00:10:00 DISTRIBUTED/submit.slurm
+
+STRATEGY=fsdp FSDP_WRAP=layers BATCH_SIZE=256 \
+  sbatch --time=00:10:00 DISTRIBUTED/submit.slurm
 ```
 
-W&B is on by default. Log in with `wandb login`, set `WANDB_MODE=offline`, or pass `--no-wandb`. A checkpoint is saved after each epoch by default; `--checkpoint-every 0` disables this. Resume with a new output directory and `--resume path/to/epoch-0001.pt --epochs 2`, where `--epochs` is the total target. 
-
-## Profile on the A100
-
-Run profiling separately from the training-time measurement:
+All measured runs finished in less than 10 minutes, so `submit.slurm` requests `00:10:00` by default. The explicit option in these examples documents the intended limit and overrides the same value from the script. Output directories include the strategy, wrapping choice, per-GPU batch size, and SLURM job ID. W&B logging is enabled by default. Use `--no-wandb` after the SLURM script name when W&B is not configured:
 
 ```bash
-profile_dir="$LUSTRE/bert_artifacts/logs/bf16-compile-profile-$(date +%Y%m%d-%H%M%S)"
-sbatch BASELINE/submit.slurm --bf16 --compile --profile --output-dir "$profile_dir"
+STRATEGY=ddp BATCH_SIZE=256 \
+  sbatch --time=00:10:00 DISTRIBUTED/submit.slurm --no-wandb
 ```
 
-Inside an interactive A100 allocation, profile with:
+The learning rate is calculated as:
+
+```text
+learning_rate = 2e-4 * (4 * per_gpu_batch_size) / 256
+```
+
+Passing `--lr` overrides the calculated value.
+
+## Profile on the A100s
+
+Profiling is kept separate from the full training-time measurement:
 
 ```bash
-profile_dir="$LUSTRE/bert_artifacts/logs/bf16-compile-profile-$(date +%Y%m%d-%H%M%S)"
-bash BASELINE/run.sh --bf16 --compile --profile --output-dir "$profile_dir"
+STRATEGY=ddp BATCH_SIZE=256 \
+  sbatch --time=00:10:00 DISTRIBUTED/submit.slurm --profile --no-wandb
+
+STRATEGY=fsdp FSDP_WRAP=model BATCH_SIZE=256 \
+  sbatch --time=00:10:00 DISTRIBUTED/submit.slurm --profile --no-wandb
+
+STRATEGY=fsdp FSDP_WRAP=layers BATCH_SIZE=256 \
+  sbatch --time=00:10:00 DISTRIBUTED/submit.slurm --profile --no-wandb
 ```
 
-The profiler skips 2 updates, warms up for 2, records 5, then stops. Override these with `--profile-skip`, `--profile-warmup`, and `--profile-steps`. The profile run writes `summary.json`, `profile/trace.json`, and `profile/operators.txt` under the output directory. With W&B enabled, its PyTorch profiler handler saves a second trace in the run files. If running offline, sync the run before viewing it on W&B. If W&B's TensorBoard tab is unavailable, download `profile/trace.json` and open it in Chrome at `chrome://tracing`. `--no-wandb` keeps only the local files. The profile run does not finish an epoch or save a checkpoint.
+The default profile skips 2 optimizer steps, warms up for 2, records 5, and then stops every rank. Rank 0 writes `profile/trace.json` and `profile/operators.txt`. The trace contains rank 0 activity, while `summary.json` reports global throughput and the largest memory allocation across the ranks.
+
+## Checkpoints
+
+A checkpoint is saved after every epoch. DDP saves the unwrapped model state. FSDP gathers the full model and optimizer state on rank 0 and offloads it to CPU before writing. The checkpoint also contains scheduler state, epoch measurements, and the random-number-generator state for every rank.
+
+Resume into a new output directory with:
+
+```bash
+STRATEGY=fsdp FSDP_WRAP=layers BATCH_SIZE=256 \
+  sbatch --time=00:10:00 DISTRIBUTED/submit.slurm \
+  --epochs 3 \
+  --resume "$LUSTRE/bert_artifacts/logs/fsdp-layers-b256-run-JOBID/checkpoints/epoch-0002.pt"
+```
+
+The strategy, wrapping choice, process count, batch size, learning rate, precision, and compilation setting must match the checkpoint.
 
 ## A100 results
 
-### Simplest baseline
+Training time includes batch loading, tokenization, forward and backward execution, gradient synchronization, and optimizer updates. It excludes model loading, dataset indexing, the initial loss check, and checkpoint writing.
 
-The completed run `simplest-baseline-20260930-190945` used one NVIDIA A100-PCIE-40GB, batch size 128, learning rate `1e-4`, float32, fixed length 384, and `num_workers=0`. Training time includes batch loading and tokenization, but excludes setup, the initial loss check, and checkpoint saving.
+### Baseline used for comparison
 
-| Run | Training time | Windows | Window throughput | Optimizer steps |
-| --- | ---: | ---: | ---: | ---: |
-| Epoch 1 | 1,222.35 s | 88,524 | 72.42 windows/s | 692 |
-| Epoch 2 | 1,223.14 s | 88,524 | 72.37 windows/s | 692 |
-| Total | 2,445.48 s (40 min 45 s) | 177,048 | 72.40 windows/s | 1,384 |
+The single-GPU reference is `bf16-compile-b256-20260930-231310` from the BASELINE deliverable. This was the best completed baseline run with batch size 256. It used one A100, learning rate `2e-4`, BF16, and `torch.compile`.
 
-The separate run `simplest-baseline-profile-20260930-205021` skipped 2 steps, warmed up for 2, and profiled 5 steps (640 windows).
+The distributed tests keep the per-GPU batch at 256 and increase the global batch from 256 to 1024. They measure scaled-batch system throughput rather than strong scaling at a fixed global batch size. The baseline processed 172,032 windows, while each distributed run processed 176,128 because the distributed sampler and `drop_last` retained a different number of complete batches. Speedups are therefore calculated from window throughput rather than total time alone.
 
-| Metric | Value |
-| --- | ---: |
-| Peak GPU memory allocated | 30.15 GiB |
-| Peak GPU memory reserved | 30.30 GiB |
-| Peak process RSS (profile run) | 1.75 GiB |
-| Profiled active time | 8.75 s |
-| Estimated supported FLOPs* | 125.25 trillion |
-| Estimated average FLOP rate* | 14.32 TFLOP/s |
-| Batch fetching, 5 profiled steps | 0.56 s |
-| `batch_to_device` host time, 5 profiled steps | 6.27 s |
-| GPU host-to-device copy time, 5 profiled steps | 0.28 ms |
+### Batch-256 comparison
 
-\* PyTorch estimates FLOPs for supported operators, mainly matrix multiplication here. The rate uses profiled wall time, so it is not peak hardware performance.
+| Run | GPUs | Per-GPU batch | Global batch | Learning rate | Epoch 1 | Epoch 2 | Total time | Global windows/s | Speedup | Peak allocation per GPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| BASELINE `bf16-compile-b256-20260930-231310` | 1 | 256 | 256 | `2e-4` | 181.37 s | 172.07 s | 353.44 s | 486.74 | 1.00x | 34.74 GiB |
+| DDP `ddp-b256-run-11158182` | 4 | 256 | 1024 | `8e-4` | 89.17 s | 47.46 s | 136.63 s | 1,289.07 | 2.65x | 35.72 GiB |
+| FSDP whole model `fsdp-model-b256-run-11159033` | 4 | 256 | 1024 | `8e-4` | 72.18 s | 46.59 s | 118.77 s | 1,482.99 | 3.05x | 33.71 GiB |
+| FSDP BERT layers `fsdp-layers-b256-run-11159142` | 4 | 256 | 1024 | `8e-4` | 50.85 s | 47.56 s | 98.41 s | 1,789.79 | 3.68x | 34.83 GiB |
 
-### Data-loading variant
+FSDP with layer wrapping had the shortest measured time and the highest overall throughput. It was 3.68 times faster than the single-GPU batch-256 baseline and 1.39 times faster than DDP by total window throughput.
 
-The completed run `updated-data-loading-20260930-213115` used 16 persistent workers, prefetch factor 2, pinned memory, and nonblocking transfers. Batch size 128, learning rate `1e-4`, precision, sequence length, and model were unchanged; `drop_last=False` kept all windows.
+The first epoch includes lazy compilation on the first training step. Steady-state performance was much closer across the distributed methods:
 
-| Run | Training time | Windows | Window throughput | Optimizer steps |
-| --- | ---: | ---: | ---: | ---: |
-| Epoch 1 | 1,233.69 s | 88,524 | 71.76 windows/s | 704 |
-| Epoch 2 | 1,234.09 s | 88,524 | 71.73 windows/s | 704 |
-| Total | 2,467.78 s (41 min 8 s) | 177,048 | 71.74 windows/s | 1,408 |
+| Run | Epoch 2 time | Epoch 2 windows/s | First step in epoch 2 |
+| --- | ---: | ---: | ---: |
+| BASELINE | 172.07 s | 499.89 | 0.81 s |
+| DDP | 47.46 s | 1,855.37 | 0.84 s |
+| FSDP whole model | 46.59 s | 1,890.36 | 0.85 s |
+| FSDP BERT layers | 47.56 s | 1,851.66 | 0.84 s |
 
-The separate run `updated-data-loading-profile-20260930-214603` skipped 2 steps, warmed up for 2, and profiled 5 steps (640 windows).
+The similar second-epoch results show that much of the total-time advantage for layer wrapping came from its shorter compilation startup.
 
-| Metric | Value |
-| --- | ---: |
-| Peak GPU memory allocated | 30.15 GiB |
-| Peak GPU memory reserved | 30.30 GiB |
-| Peak trainer process RSS (profile run) | 1.71 GiB |
-| Profiled active time | 8.63 s |
-| Estimated supported FLOPs* | 125.25 trillion |
-| Estimated average FLOP rate* | 14.51 TFLOP/s |
-| Batch fetching, 5 profiled steps | 0.38 ms |
-| `batch_to_device` host time, 5 profiled steps | 1.02 ms |
-| GPU host-to-device copy time, 5 profiled steps | 0.29 ms |
+### Batch-288 attempts
 
-\* PyTorch estimates FLOPs for supported operators, mainly matrix multiplication here. The rate uses profiled wall time, so it is not peak hardware performance. Process RSS excludes DataLoader workers.
-
-The full run was 0.9% slower than the simplest baseline despite the shorter host transfer call. Worker sharding produced more partial batches (704 rather than 692 updates per epoch) for the same 88,524 windows, so both windows and steps matter when comparing these runs.
-
-### BF16 and compilation
-
-The completed run `bf16-compile-20260930-224716` combined BF16 autocast and `torch.compile` in its default mode. It used batch size 128 and learning rate `1e-4`, like the data-loading run. We avoided `max-autotune` to limit compilation startup time. With `drop_last=True`, 460 fewer windows were processed per epoch than in the earlier run.
-
-| Run | Training time | Windows | Window throughput | Optimizer steps |
-| --- | ---: | ---: | ---: | ---: |
-| Epoch 1 | 182.15 s | 88,064 | 483.47 windows/s | 688 |
-| Epoch 2 | 179.03 s | 88,064 | 491.89 windows/s | 688 |
-| Total | 361.18 s (6 min 1 s) | 176,128 | 487.64 windows/s | 1,376 |
-
-The separate run `bf16-compile-profile-20260930-224151` skipped 2 steps, warmed up for 2, and profiled 5 steps (640 windows).
-
-| Metric | Value |
-| --- | ---: |
-| Peak GPU memory allocated | 18.07 GiB |
-| Peak GPU memory reserved | 18.29 GiB |
-| Peak trainer process RSS (profile run) | 2.30 GiB |
-| Profiled active time | 1.27 s |
-| Estimated supported FLOPs* | 125.25 trillion |
-| Estimated average FLOP rate* | 98.77 TFLOP/s |
-| Batch fetching, 5 profiled steps | 0.30 ms |
-| `batch_to_device` host time, 5 profiled steps | 0.94 ms |
-| GPU host-to-device copy time, 5 profiled steps | 0.30 ms |
-
-\* PyTorch estimates FLOPs for supported operators, mainly matrix multiplication here. The rate uses profiled wall time, so it is not peak hardware performance. Process RSS excludes DataLoader workers.
-
-Window throughput was 6.80× the data-loading run, and peak GPU allocation fell by 40%. This is the combined effect of BF16, compilation, and dropping partial batches; these runs do not isolate each change. Loss remained finite. The first training step took 40.94 s in the profile run and 4.82 s in the later full run, consistent with compiler-cache reuse. Both times include batch loading and execution, so neither is a pure compilation-time measurement.
-
-### Larger batch: 256
-
-The completed run `bf16-compile-b256-20260930-231310` used batch size 256 and learning rate `2e-4`; the other BF16/compile settings stayed the same. `drop_last=True` kept full batches and omitted 2,508 windows per epoch relative to the data-loading run.
-
-| Run | Training time | Windows | Window throughput | Optimizer steps |
-| --- | ---: | ---: | ---: | ---: |
-| Epoch 1 | 181.37 s | 86,016 | 474.26 windows/s | 336 |
-| Epoch 2 | 172.07 s | 86,016 | 499.89 windows/s | 336 |
-| Total | 353.44 s (5 min 53 s) | 172,032 | 486.74 windows/s | 672 |
-
-The separate run `bf16-compile-b256-profile-20260930-231057` skipped 2 steps, warmed up for 2, and profiled 5 steps (1,280 windows).
-
-| Metric | Value |
-| --- | ---: |
-| Peak GPU memory allocated | 34.74 GiB |
-| Peak GPU memory reserved | 35.26 GiB |
-| Peak trainer process RSS (profile run) | 2.91 GiB |
-| Profiled active time | 2.49 s |
-| Estimated supported FLOPs* | 250.50 trillion |
-| Estimated average FLOP rate* | 100.61 TFLOP/s |
-| Batch fetching, 5 profiled steps | 0.36 ms |
-| `batch_to_device` host time, 5 profiled steps | 0.99 ms |
-| GPU host-to-device copy time, 5 profiled steps | 0.53 ms |
-
-\* PyTorch estimates FLOPs for supported operators, mainly matrix multiplication here. The rate uses profiled wall time, so it is not peak hardware performance. Process RSS excludes DataLoader workers.
-
-Window throughput was nearly unchanged from batch 128 (486.74 versus 487.64 windows/s), while peak GPU allocation rose from 18.07 to 34.74 GiB. It processed 4,096 fewer windows, so the shorter total time does not show improved throughput. The learning rate also changed, so loss values are not a controlled batch-size comparison; both epoch losses remained finite. The first step took 28.65 s in the profile run and 11.31 s in the later full run; these include more than compilation.
-
-## Possible future updates
-
-- Stage the dataset on `$LOCAL_SCRATCH` for each training job and compare staging plus data-loading time with Lustre. The scratch directory is temporary, so the data must be copied for every run. Since the current code reads the JSON once into host memory, keep staging and initialization time separate from epoch training time.
-- Tokenize windows once, save the prepared data on disk, then load it into CPU memory and retain it for the training epochs. Measure preprocessing, cache loading, host-memory use, and training time separately.
+Batch size 288 was not kept for the final comparison because the unsuccessful attempts ended with CUDA out-of-memory errors. Batch size of 256 was therefore the best measured setting for all three distributed methods.

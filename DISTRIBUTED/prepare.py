@@ -35,7 +35,7 @@ def main():
     model_id = "google-bert/bert-base-uncased"
     tokenizer = AutoTokenizer.from_pretrained(model_id, revision=args.revision, use_fast=True)
     model = AutoModelForQuestionAnswering.from_pretrained(model_id, revision=args.revision)
-    
+
     model.bert.save_pretrained(args.model_dir)
     tokenizer.save_pretrained(args.model_dir)
     provenance = {"model_id": model_id, "revision": args.revision,
